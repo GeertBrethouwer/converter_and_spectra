@@ -1,10 +1,10 @@
-# converter_and_spectra: restart files between HiCHAN and FDCHAN, and their spectra
+# converter_and_spectra: restart files between HiCHAN, FDCHAN and stag4dns, and their spectra
 
 Two programs:
 
 * `rsconv`: conversion of restart files (below);
 * `rsspec`: streamwise, spanwise and two-dimensional spectra of the velocities and scalars from restart files of
-  either code (section [Spectra](#spectra-rsspec)).
+  HiCHAN, FDCHAN or [stag4dns](https://github.com/GeertBrethouwer/stag4dns) (section [Spectra](#spectra-rsspec)).
 * `tools/slices.py`: 2D slices (xz-, xy-, yz-planes) of the velocities and scalars from restart files of either
   code, for visualisation (section [Slices](#slices-toolsslicespy)).
 
@@ -12,6 +12,7 @@ Two programs:
 
 * **HiCHAN → FDCHAN** (`h2f`) and **FDCHAN → HiCHAN** (`f2h`), velocities and scalars;
 * **FDCHAN single ↔ double precision** (`f2f`);
+* **HiCHAN → stag4dns** (`h2s`), velocities and scalars (section [HiCHAN → stag4dns](#hichan--stag4dns-h2s));
 * to a **different resolution in x and z** (`--nx`, `--nz`, any of the conversions, also HiCHAN → HiCHAN with
   `h2h`), by spectral interpolation (zero padding or truncation of the Fourier modes).
 
@@ -63,6 +64,7 @@ make test
 ./rsconv f2h <fdchan_in.bin>  <hichan_restart> [options]
 ./rsconv f2f <fdchan_in.bin>  <fdchan_out.bin> [options]
 ./rsconv h2h <hichan_restart> <hichan_restart> [options]
+./rsconv h2s <hichan_restart> <stag4dns_restart> [options]
 ```
 
 A HiCHAN restart is a pair `<name>.bin` + `<name>.hdr` and is given by `<name>` (with or without the extension,
@@ -70,13 +72,14 @@ e.g. `data/restart`). An FDCHAN restart is one file (`data/restart.bin`).
 
 | option | meaning |
 |---|---|
-| `--nx N` | nx of the output (nx/2 kx-modes); default: as the input |
-| `--nz N` | nz of the output: FDCHAN z-points or HiCHAN Fourier modes; default: as the input |
+| `--nx N` | nx of the output (nx/2 kx-modes; `h2s`: x grid points); default: as the input |
+| `--nz N` | nz of the output: FDCHAN/stag4dns z-points or HiCHAN Fourier modes; default: as the input |
+| `--yfile FILE` | `h2s`: the y-grid file of a `grid_type = 'file'` run (ny values) |
 | `--single`, `--double` | precision of an FDCHAN output; default: as an FDCHAN input, double for a HiCHAN input |
 | `--nscal N` | keep only the first N scalars |
 | `--time T` | time in the output header (default: as the input) |
 | `--step N`, `--dt DT` | HiCHAN output: step number and time step in the header (default 0 and 1e-4 from FDCHAN, which does not store them; as the input for `h2h`) |
-| `--grid TYPE ALPHA ORDER` | HiCHAN output: grid_type, grid_alpha, fd_order written to the header (for information; HiCHAN does not read them) |
+| `--grid TYPE ALPHA ORDER` | HiCHAN output: grid_type, grid_alpha, fd_order written to the header (for information; HiCHAN does not read them); `h2s`: the y-grid of the run (default: from the HiCHAN header; ORDER ignored) |
 | `--threads N` | threads (default: all cores) |
 | `-f` | overwrite an existing output file |
 
@@ -147,9 +150,42 @@ Large files, as a batch job on one Arrhenius node:
 
   `IN` the FDCHAN file, `PREC` the output precision (default `double`; `single` for fdchan_sp), `OUT` (default
   `restart_double.bin` / `restart_single.bin` next to it), `NZ`, `NX`, `NSCAL`.
+* `examples/arrhenius_h2s.sh`: HiCHAN → stag4dns (`HICHAN`, `OUT`, `NX`, `NZ`, `NSCAL`, `YFILE`); prints the input lines:
+
+  ```bash
+  sbatch -A <your-account> --export=ALL,HICHAN=/scratch/geert/run/data/restart,NX=384,NZ=288 $HOME/converter_and_spectra/examples/arrhenius_h2s.sh
+  ```
 * `examples/arrhenius_convert.sh`: any conversion (edit its last lines).
 Speed: about 0.2 GB/s on 4 cores (compute bound); on a 72-core node the file system sets the speed, a few minutes
 for a 2560 × 385 × 1920 restart with one scalar (76 GB).
+
+### HiCHAN → stag4dns (`h2s`)
+
+stag4dns stores the physical fields on a staggered grid: u, v, w, p, s₁ … sₙ, each a real(8) array (nx, ny − 1, nz)
+in Fortran order, with u at the x-faces x = i Δx (i = 1 … nx), v at the y-faces = the ny grid points 1 … ny − 1 (the
+last is the top wall), w at the z-faces, p and the scalars at the cell centres ((i − ½) Δx, y_c, (k − ½) Δz); the
+cell centres y_c are those of stag4dns (the mapping of the grid at half-integer index). `h2s`
+
+* evaluates HiCHAN's Fourier series in x and z **exactly** at these points (phase shifts for the faces/centres; zero
+  padding or truncation for another `--nx`/`--nz`, which are grid points here; the Nyquist modes are not kept);
+* takes v at the grid points as it is (no interpolation), and interpolates u, w and the scalars from the grid points
+  to the cell centres with 6-point Lagrange stencils (6th order; one-sided at the walls);
+* writes p = 0 and the header (time, step, dt, the grid), and prints the lines for the stag4dns input.
+
+```bash
+./rsconv h2s /scratch/geert/hichan_run/data/restart restart_s4 --nx 384 --nz 288
+```
+
+The y-grid (`ny`, `grid_type`, `grid_alpha`) must be the same in both runs; it is taken from the HiCHAN header
+(`--grid tanh 4.5 8` to set it, `--yfile grid.in` for `grid_type = 'file'`). A 4th-order finite-difference grid
+needs more points than HiCHAN has Fourier modes (about 1.5× in x and z). The field is divergence-free with HiCHAN's
+derivatives, not exactly with the 4th-order staggered ones of stag4dns: stag4dns projects it after reading
+(printing max|div| before, e.g. 3.6e-6 for a TS-wave field; after the projection 1e-15).
+
+Test (HiCHAN TS wave, Re = 7500, α = 1, ny = 65, run to t = 50, converted with `--nx 48 --nz 4`, stag4dns continued
+to t = 150): stag4dns's first `log.dat` line reproduces HiCHAN's last (τ_w 2.666630e-4 / 2.666667e-4, Re_τ 122.4737 /
+122.4745, E_kin 2.524564e-10 / 2.524669e-10, E_mode 5.049296e-10 / 5.049338e-10), and the growth rate of the
+continued run is the Orr–Sommerfeld value within 0.4 %.
 
 ## Spectra (`rsspec`)
 
@@ -158,7 +194,8 @@ for a 2560 × 385 × 1920 restart with one scalar (76 GB).
 ```
 
 reads the y-planes at the chosen positions of all fields (u, v, w, the scalars) from HiCHAN or FDCHAN restart files
-(also mixed, single or double precision; same nx, ny, nz, lx, lz) and writes, per position, into `--out`:
+(also mixed, single or double precision; same nx, ny, nz, lx, lz), or from stag4dns restart files, and writes, per
+position, into `--out`:
 
 | file | contents |
 |---|---|
@@ -188,7 +225,19 @@ kx kz E2 against λ (`tools/plot_spectra.py`).
 | `--out DIR` | output directory (default `spectra`) |
 | `--threads N` | threads (default: all cores) |
 
-The nearest grid points are used; the actual y and y⁺ are printed. Several files are averaged (time samples): a
+The nearest grid points are used; the actual y and y⁺ are printed.
+
+**stag4dns files** (`<name>` or `<name>.bin`, recognised by their header) hold the physical fields on the staggered
+grid: the positions are then the **cell centres** (`--j` counts them from 0 next to the bottom wall; `--sym` mirrors
+centre j to ny − 2 − j), where u, w and the scalars are stored; v is interpolated there from the y-faces (4th order,
+2nd order next to the walls). The Fourier coefficients come from FFTs of each plane (the staggering in x and z
+changes only their phases, not the spectra); the kx Nyquist mode is left out as for the other codes. stag4dns files
+cannot be averaged together with HiCHAN/FDCHAN files (other y-positions). The y-grid comes from the stag4dns header
+(`--yfile` for `grid_type = 'file'`). Example:
+
+```bash
+./rsspec --yplus 5,15,30,100 --retau 180 --sym --out spectra /scratch/geert/s4_run/data/samples/restart_t*
+``` Several files are averaged (time samples): a
 run overwrites its restart file every `iout_restart` steps, so keep copies for averages: both codes write them
 with `tout_samples` (or `iout_samples`) into `data/samples/restart_t<time>.bin` (HiCHAN: `&output`, also `.hdr`). Only the needed planes are read:
 seconds even for production files.
@@ -378,7 +427,8 @@ Things to know:
 
 ## Tests
 
-`make test` runs `tests/test_fft`, `tests/test_roundtrip.py` (rsconv) and `tests/test_spectra.py` (rsspec).
+`make test` runs `tests/test_fft`, `tests/test_roundtrip.py` (rsconv), `tests/test_spectra.py` (rsspec),
+`tests/test_slices.py` and `tests/test_stag4dns.py` (h2s and rsspec on stag4dns files).
 
 | test | result |
 |---|---|
@@ -391,4 +441,6 @@ Things to know:
 | FDCHAN turbulent field (32 × 65 × 48, one scalar, 300 steps) → f2h → HiCHAN (CPU build) | HiCHAN's first log line: τ_w, Re_τ, dS/dy at both walls identical to FDCHAN's last; U_b 1.000007 (Nyquist energy dropped, coarse grid); div_max 0.34, then 1e-14 after one step |
 | HiCHAN turbulent field (same grid, 300 steps) → h2f → FDCHAN | FDCHAN's first log line: U_b, τ_w, Re_τ, dS/dy identical to HiCHAN's last; div_max 7e-15; E_kin within 0.1 % |
 | `tests/test_spectra.py`: rsspec against numpy from the physical field (random HiCHAN file, two scalars) | variance, Ex (FFTs in x), Ez (FFTs in z), E2: to the 9 digits of the output; FDCHAN file of the same field: the same spectra; single precision: 3e-8; two files: their average; `--sym`, `--yplus`, `--y`, the means |
+| `tests/test_stag4dns.py`: h2s of an analytic HiCHAN field (5 Fourier modes, smooth y-profiles; ny = 33, 65, 129; same and finer nx, nz) against the Fourier series evaluated at the staggered points | v (at the grid points): 2e-15 (phases, zero padding exact); u, w, s at the centres: 6th-order convergence of the y-interpolation (4.6e-6, 7.5e-8, 1.2e-9); p = 0, header |
+| rsspec on a stag4dns file against numpy from the stored physical field (u, v interpolated to the centre, s1; two positions) | Ex, Ez, variance: 1e-9 (the 9 digits of the output); `--y`/`--sym` positions at the centres; mixing with HiCHAN files refused |
 | `tests/test_slices.py`: slices.py on a random HiCHAN file against a direct evaluation of the Fourier series (`--upsample` 1 and 1.5, `--fluct`); the FDCHAN file of the same field (double, single precision); an FDCHAN file with odd nz and with Nyquist content (stored z-values reproduced, `--upsample 2`); positions, `.npz`, plot_slices.py | 4e-15 (single precision 4e-8); on a HiCHAN restart identical to HiCHAN's restart_slices.py |

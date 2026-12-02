@@ -1,4 +1,4 @@
-// rsio.hpp: reading HiCHAN and FDCHAN restart files (headers, planes) and an FFT of any length; used by
+// rsio.hpp: reading HiCHAN, FDCHAN and stag4dns restart files (headers, planes) and an FFT of any length; used by
 // rsconv (conversion) and rsspec (spectra). File formats: see README.md.
 #pragma once
 #include <algorithm>
@@ -11,6 +11,8 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <fcntl.h>
+#include <unistd.h>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -115,7 +117,7 @@ class FFT {
 
 // ------------------------------------------------------------------------------------------- file descriptions
 struct Desc {
-  std::string fmt;          // "hichan" or "fdchan"
+  std::string fmt;          // "hichan", "fdchan" or "stag4dns"
   std::string bin, hdr;     // data file, HiCHAN header file
   int nx = 0, ny = 0, nz = 0, nf = 0, prec = 8;  // nf: number of fields (3 + nscal); prec: bytes per real
   double lx = 0, lz = 0, time = 0, dt = 0;
@@ -127,6 +129,10 @@ struct Desc {
   long long plane_bytes() const { return (long long)nkx() * nz * 2 * prec; }
   long long field_bytes() const { return plane_bytes() * ny; }
   long long offset() const { return fmt == "fdchan" ? 40 : 0; }
+  // stag4dns: physical real64 fields (nx, ny-1, nz) in Fortran order: u, v, w, p, s_1..s_n (nf = 3 + n counts
+  // u, v, w and the scalars; the pressure is stored after w); ny = points incl. the walls = cells + 1
+  int ncell() const { return ny - 1; }
+  long long s4_field_bytes() const { return 8LL * nx * ncell() * nz; }
 };
 
 inline long long file_size(const std::string& f) {
@@ -186,12 +192,148 @@ inline Desc read_fdchan(const std::string& name) {
   return d;
 }
 
+// first line of the .hdr file (empty if there is none)
+inline std::string hdr_first_line(const std::string& name) {
+  std::ifstream h(strip(name) + ".hdr");
+  std::string line;
+  if (h) std::getline(h, line);
+  return h ? line : std::string();
+}
+
+inline bool is_stag4dns(const std::string& name) {
+  return hdr_first_line(name).find("stag4dns") != std::string::npos;
+}
+
 inline bool is_hichan(const std::string& name) {
   std::ifstream h(strip(name) + ".hdr");
-  return bool(h);
+  return bool(h) && !is_stag4dns(name);
+}
+
+// stag4dns restart: <name>.hdr (text: a comment line '# stag4dns restart: ...', then
+// nx ny nz nscal lx lz time istep dt grid_type grid_alpha) and <name>.bin (physical fields, see Desc)
+inline Desc read_stag4dns(const std::string& name) {
+  Desc d;
+  d.fmt = "stag4dns";
+  const std::string b = strip(name);
+  d.bin = b + ".bin"; d.hdr = b + ".hdr";
+  std::ifstream h(d.hdr);
+  if (!h) fail("cannot open the stag4dns header " + d.hdr);
+  std::string line;
+  std::getline(h, line);
+  int ns = 0;
+  if (!(h >> d.nx >> d.ny >> d.nz >> ns >> d.lx >> d.lz >> d.time >> d.step >> d.dt)) fail("cannot read " + d.hdr);
+  if (!(h >> d.grid_type >> d.grid_alpha)) d.grid_type = "unknown";
+  d.nf = 3 + ns;
+  d.prec = 8;
+  const long long need = d.s4_field_bytes() * (4 + ns), have = file_size(d.bin);
+  if (have < need)
+    fail(d.bin + " is too short: " + std::to_string(have) + " bytes, the header needs " + std::to_string(need));
+  return d;
+}
+
+// any of the three formats
+inline Desc read_any(const std::string& name) {
+  if (is_stag4dns(name)) return read_stag4dns(name);
+  if (is_hichan(name)) return read_hichan(name);
+  return read_fdchan(name);
+}
+
+// ------------------------------------------------------------------------------------------- y-grids
+// Fornberg (1988) weights c[k * (m+1) + d] for derivative order d = 0..m at z from the nodes x[0..n)
+inline std::vector<double> fd_weights(double z, const std::vector<double>& x, int m) {
+  const int n = int(x.size());
+  std::vector<double> c(size_t(n) * (m + 1), 0.0);
+  auto C = [&](int i, int d) -> double& { return c[size_t(i) * (m + 1) + d]; };
+  double c1 = 1, c4 = x[0] - z;
+  C(0, 0) = 1;
+  for (int i = 1; i < n; ++i) {
+    const int mn = std::min(i, m);
+    double c2 = 1, c5 = c4;
+    c4 = x[size_t(i)] - z;
+    for (int j = 0; j < i; ++j) {
+      const double c3 = x[size_t(i)] - x[size_t(j)];
+      c2 *= c3;
+      if (j == i - 1) {
+        for (int k = mn; k >= 1; --k) C(i, k) = c1 * (k * C(i - 1, k - 1) - c5 * C(i - 1, k)) / c2;
+        C(i, 0) = -c1 * c5 * C(i - 1, 0) / c2;
+      }
+      for (int k = mn; k >= 1; --k) C(j, k) = (c4 * C(j, k) - k * C(j, k - 1)) / c3;
+      C(j, 0) = c4 * C(j, 0) / c3;
+    }
+    c1 = c2;
+  }
+  return c;
+}
+
+// the ny grid points (y[0] = -1, y[ny-1] = 1) of HiCHAN, FDCHAN and stag4dns (faces of the staggered grid)
+inline std::vector<double> grid_points(int ny, const std::string& type, double alpha, const std::string& file) {
+  std::vector<double> y(static_cast<size_t>(ny));
+  if (!file.empty()) {
+    std::ifstream f(file);
+    if (!f) fail("cannot open the y-grid file " + file);
+    for (int j = 0; j < ny; ++j)
+      if (!(f >> y[size_t(j)])) fail("the y-grid file " + file + " has fewer than ny = " + std::to_string(ny) + " values");
+  } else {
+    for (int j = 0; j < ny; ++j) {
+      const double xi = double(j) / (ny - 1);
+      if (type == "tanh") y[size_t(j)] = std::tanh(alpha * (xi - 0.5)) / std::tanh(0.5 * alpha);
+      else if (type == "uniform") y[size_t(j)] = -1 + 2 * xi;
+      else if (type == "cosine") y[size_t(j)] = -std::cos(M_PI * xi);
+      else fail("unknown grid type '" + type + "' (tanh, uniform, cosine; or a y-grid file)");
+    }
+  }
+  y[0] = -1;
+  y[size_t(ny - 1)] = 1;
+  return y;
+}
+
+// the ny-1 cell centres of stag4dns for these grid points, exactly as stag4dns computes them: the mapping at
+// eta = c - 1/2 (analytic for 'tanh'/'uniform'; for a grid from a file a 6-point Fornberg stencil on the
+// points in index space, with polynomially extrapolated points outside the walls)
+inline std::vector<double> stag4dns_centres(int ny, const std::string& type, double alpha, const std::string& file) {
+  const int nc = ny - 1;
+  std::vector<double> yc(static_cast<size_t>(nc));
+  if (file.empty() && (type == "tanh" || type == "uniform")) {
+    for (int c = 1; c <= nc; ++c) {
+      const double xi = (c - 0.5) / nc;
+      yc[size_t(c - 1)] = type == "tanh" ? std::tanh(alpha * (xi - 0.5)) / std::tanh(0.5 * alpha) : -1 + 2 * xi;
+    }
+    return yc;
+  }
+  const std::vector<double> yp = grid_points(ny, type, alpha, file);
+  std::vector<double> ye(size_t(nc + 13));  // ye[j + 6], j = -6 .. nc+6
+  for (int j = 0; j <= nc; ++j) ye[size_t(j + 6)] = yp[size_t(j)];
+  auto feval = [&](double eta, int j0, int j1) {  // polynomial through points j0..j1 (index space) at eta
+    std::vector<double> x;
+    for (int q = j0; q <= j1; ++q) x.push_back(q);
+    const std::vector<double> w = fd_weights(eta, x, 1);
+    double s = 0;
+    for (int q = j0; q <= j1; ++q) s += w[size_t(q - j0) * 2] * ye[size_t(q + 6)];
+    return s;
+  };
+  for (int j = 1; j <= 6; ++j) {
+    ye[size_t(-j + 6)] = feval(-j, 0, 5);
+    ye[size_t(nc + j + 6)] = feval(nc + j, nc - 5, nc);
+  }
+  for (int c = 1; c <= nc; ++c) {
+    const double eta = c - 0.5;
+    int j0 = int(std::lround(eta)) - 3;
+    j0 = std::max(-6, std::min(nc + 1, j0));
+    yc[size_t(c - 1)] = feval(eta, j0, j0 + 5);
+  }
+  return yc;
 }
 
 inline void print_desc(const Desc& d, const char* what) {
+  if (d.fmt == "stag4dns") {
+    std::printf("%s: stag4dns restart (%s)\n", what, d.bin.c_str());
+    std::printf("  nx = %d, ny = %d points (%d cells), nz = %d (grid points), %d scalar(s), double precision\n", d.nx,
+                d.ny, d.ncell(), d.nz, d.nf - 3);
+    std::printf("  lx = %.10g, lz = %.10g, time = %.10g, step = %ld, dt = %.6g, grid %s alpha = %g\n", d.lx, d.lz,
+                d.time, d.step, d.dt, d.grid_type.c_str(), d.grid_alpha);
+    std::printf("  %.2f GB\n", double(d.s4_field_bytes()) * (d.nf + 1) / 1e9);
+    return;
+  }
   std::printf("%s: %s restart (%s)\n", what, d.fmt == "hichan" ? "HiCHAN" : "FDCHAN", d.bin.c_str());
   std::printf("  nx = %d (%d kx modes), ny = %d, nz = %d (%s), %d scalar(s), %s precision\n", d.nx, d.nkx(), d.ny, d.nz,
               d.fmt == "hichan" ? "Fourier modes" : "z-points", d.nf - 3, d.prec == 8 ? "double" : "single");

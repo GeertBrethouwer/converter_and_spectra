@@ -1,5 +1,6 @@
 // rsspec: one-dimensional streamwise and spanwise spectra and two-dimensional (streamwise-spanwise) spectra of the
-// velocity components and scalars at chosen wall-normal positions, from HiCHAN or FDCHAN restart files. Several
+// velocity components and scalars at chosen wall-normal positions, from HiCHAN, FDCHAN or stag4dns restart files
+// (stag4dns: at the cell centres, v interpolated there; the kx Nyquist mode is left out as for the others). Several
 // files (time samples) are averaged; --sym also averages the mirror position in the upper half of the channel.
 //
 //   rsspec [options] <file> [<file> ...]          (see usage() or README.md)
@@ -15,26 +16,9 @@
 #include <map>
 #include <sys/stat.h>
 
-// y-grid as in both codes (y[0] = -1, y[ny-1] = 1)
+// y-grid as in the codes (y[0] = -1, y[ny-1] = 1): grid_points in rsio.hpp
 static std::vector<double> ygrid(int ny, const std::string& type, double alpha, const std::string& file) {
-  std::vector<double> y(static_cast<size_t>(ny));
-  if (!file.empty()) {
-    std::ifstream f(file);
-    if (!f) fail("cannot open the y-grid file " + file);
-    for (int j = 0; j < ny; ++j)
-      if (!(f >> y[size_t(j)])) fail("the y-grid file " + file + " has fewer than ny = " + std::to_string(ny) + " values");
-    return y;
-  }
-  for (int j = 0; j < ny; ++j) {
-    const double xi = double(j) / (ny - 1);
-    if (type == "tanh") y[size_t(j)] = std::tanh(alpha * (xi - 0.5)) / std::tanh(0.5 * alpha);
-    else if (type == "uniform") y[size_t(j)] = -1 + 2 * xi;
-    else if (type == "cosine") y[size_t(j)] = -std::cos(M_PI * xi);
-    else fail("unknown grid type '" + type + "' (tanh, uniform, cosine; or --yfile)");
-  }
-  y[0] = -1;
-  y[size_t(ny - 1)] = 1;
-  return y;
+  return grid_points(ny, type, alpha, file);
 }
 
 static std::vector<double> numbers(const std::string& s) {
@@ -55,6 +39,13 @@ class PlaneReader {
   PlaneReader(const Desc& d, int nth) : d_(d), nth_(nth) {
     f_ = std::fopen(d.bin.c_str(), "rb");
     if (!f_) fail("cannot open " + d.bin);
+    if (d.fmt == "stag4dns") {
+      fft_.reset(new FFT(d.nz));
+      fftx_.reset(new FFT(d.nx));
+      work_.assign(size_t(nth), std::vector<cd>(std::max(fft_->work_size(), fftx_->work_size()) +
+                                                size_t(std::max(d.nx, d.nz))));
+      return;
+    }
     if (d.fmt == "fdchan") {
       fft_.reset(new FFT(d.nz));
       work_.assign(size_t(nth), std::vector<cd>(fft_->work_size() + size_t(d.nz)));
@@ -63,6 +54,7 @@ class PlaneReader {
   }
   ~PlaneReader() { std::fclose(f_); }
   void read(int field, int j, std::vector<cd>& S) {
+    if (d_.fmt == "stag4dns") { read_s4(field, j, S); return; }
     const long long off = d_.offset() + d_.field_bytes() * field + d_.plane_bytes() * j;
     if (fseeko(f_, off_t(off), SEEK_SET) || std::fread(raw_.data(), 1, raw_.size(), f_) != raw_.size())
       fail("read error in " + d_.bin);
@@ -88,9 +80,62 @@ class PlaneReader {
   Desc d_;
   int nth_;
   std::FILE* f_;
-  std::unique_ptr<FFT> fft_;
+  std::unique_ptr<FFT> fft_, fftx_;
   std::vector<std::vector<cd>> work_;
   std::vector<char> raw_;
+  // stag4dns: row r (0-based y index of the stored array) of field fs, all z: f[k * nx + i]
+  void row_s4(int fs, int r, std::vector<double>& f) {
+    const int nx = d_.nx, nz = d_.nz, nc = d_.ncell();
+    f.resize(size_t(nx) * nz);
+    for (int k = 0; k < nz; ++k) {
+      const long long off = d_.s4_field_bytes() * fs + 8LL * nx * ((long long)k * nc + r);
+      if (fseeko(f_, off_t(off), SEEK_SET) || std::fread(f.data() + size_t(k) * nx, 8, size_t(nx), f_) != size_t(nx))
+        fail("read error in " + d_.bin);
+    }
+  }
+  // stag4dns: field q (0 u, 1 v, 2 w, 3.. scalars) at the cell centre j (0-based) -> coefficients S[mi * nkx + i],
+  // c = (1/(nx nz)) sum f exp(-i (kx x + kz z)) (the staggering shifts only the phases)
+  void read_s4(int q, int j, std::vector<cd>& S) {
+    const int nx = d_.nx, nz = d_.nz, nkx = d_.nkx(), nc = d_.ncell();
+    std::vector<double> f, g;
+    if (q == 1) {
+      // v at the centre c = j+1 from the y-faces (stored rows: face r+1); 4th-order interpolation, 2nd order
+      // next to the walls (v = 0 at the faces 0 and nc)
+      auto face = [&](int fc, std::vector<double>& h) {
+        if (fc <= 0 || fc >= nc) { h.assign(size_t(nx) * nz, 0.0); return; }
+        row_s4(1, fc - 1, h);
+      };
+      const int c = j + 1;
+      std::vector<double> a, b;
+      face(c - 1, a); face(c, b);
+      f.resize(a.size());
+      if (c == 1 || c == nc) {
+        for (size_t e = 0; e < f.size(); ++e) f[e] = 0.5 * (a[e] + b[e]);
+      } else {
+        std::vector<double> a2, b2;
+        face(c - 2, a2); face(c + 1, b2);
+        for (size_t e = 0; e < f.size(); ++e) f[e] = 9. / 16 * (a[e] + b[e]) - 1. / 16 * (a2[e] + b2[e]);
+      }
+    } else {
+      row_s4(q < 3 ? q : q + 1, j, f);   // stored: u, v, w, p, s_n
+    }
+    std::vector<cd> G(size_t(nkx) * nz);
+    parallel_for(nz, nth_, [&](int k, int t) {
+      cd* line = work_[size_t(t)].data();
+      cd* w = line + nx;
+      for (int i = 0; i < nx; ++i) line[i] = cd(f[size_t(k) * nx + i], 0);
+      fftx_->exec(line, -1, w);
+      for (int i = 0; i < nkx; ++i) G[size_t(k) * nkx + i] = line[i] / double(nx);
+    });
+    S.assign(size_t(nkx) * nz, cd(0, 0));
+    parallel_for(nkx, nth_, [&](int i, int t) {
+      cd* line = work_[size_t(t)].data();
+      cd* w = line + nz;
+      for (int k = 0; k < nz; ++k) line[k] = G[size_t(k) * nkx + i];
+      fft_->exec(line, -1, w);
+      for (int m = 0; m < nz; ++m) S[size_t(m) * nkx + i] = line[m] / double(nz);
+    });
+  }
   double get(long long k) const {
     if (d_.prec == 8) { double x; std::memcpy(&x, raw_.data() + k * 8, 8); return x; }
     float x; std::memcpy(&x, raw_.data() + k * 4, 4); return double(x);
@@ -100,8 +145,9 @@ class PlaneReader {
 static void usage() {
   std::puts(
       "usage: rsspec [options] <restart> [<restart> ...]\n"
-      "  Spectra of u, v, w and the scalars at chosen y-positions, averaged over the files (HiCHAN restarts as\n"
-      "  <name> or <name>.bin/.hdr, FDCHAN restarts as <file>.bin; all with the same nx, ny, nz, lx, lz).\n"
+      "  Spectra of u, v, w and the scalars at chosen y-positions, averaged over the files (HiCHAN and stag4dns\n"
+      "  restarts as <name> or <name>.bin/.hdr, FDCHAN restarts as <file>.bin; all with the same nx, ny, nz, lx, lz).\n"
+      "  stag4dns: the positions are the cell centres (--j: centre index, 0 = next to the bottom wall).\n"
       "positions (one of):\n"
       "  --yplus a,b,...     distances from the bottom wall in wall units (needs --retau)\n"
       "  --y a,b,...         y-values (-1 = bottom wall, 0 = centre, 1 = top wall)\n"
@@ -153,23 +199,31 @@ int main(int argc, char** argv) {
   if (!yplus.empty() && retau <= 0) fail("--yplus needs --retau");
 
   std::vector<Desc> D;
-  for (const std::string& f : files) D.push_back(is_hichan(f) ? read_hichan(f) : read_fdchan(f));
+  for (const std::string& f : files) D.push_back(read_any(f));
   const Desc& d0 = D[0];
+  for (const Desc& d : D)
+    if ((d.fmt == "stag4dns") != (d0.fmt == "stag4dns"))
+      fail("stag4dns files (fields at the cell centres) cannot be averaged with HiCHAN/FDCHAN files (grid points)");
+  const bool s4 = (d0.fmt == "stag4dns");
   for (const Desc& d : D)
     if (d.nx != d0.nx || d.ny != d0.ny || d.nz != d0.nz || std::abs(d.lx - d0.lx) > 1e-10 * d0.lx ||
         std::abs(d.lz - d0.lz) > 1e-10 * d0.lz)
       fail(d.bin + " has another grid or box than " + d0.bin);
   int nf = d0.nf;
   for (const Desc& d : D) nf = std::min(nf, d.nf);
-  const int ny = d0.ny, nkx = d0.nkx(), nz = d0.nz, nzh = nz / 2;  // kz indices 0..nzh (nzh = Nyquist if even)
+  // y positions: the grid points, for stag4dns the cell centres (ny - 1 of them)
+  const int ny = s4 ? d0.ncell() : d0.ny, nkx = d0.nkx(), nz = d0.nz, nzh = nz / 2;  // kz 0..nzh (Nyquist if even)
   const double dkx = 2 * M_PI / d0.lx, dkz = 2 * M_PI / d0.lz;
 
   // y-grid
   if (gtype.empty() && yfile.empty())
     for (const Desc& d : D)
-      if (d.fmt == "hichan" && d.grid_type != "unknown") { gtype = d.grid_type; alpha = d.grid_alpha; break; }
+      if (d.fmt != "fdchan" && d.grid_type != "unknown" && d.grid_type != "file") {
+        gtype = d.grid_type; alpha = d.grid_alpha; break;
+      }
   std::vector<double> y;
-  if (!gtype.empty() || !yfile.empty()) y = ygrid(ny, gtype, alpha, yfile);
+  if (!gtype.empty() || !yfile.empty())
+    y = s4 ? stag4dns_centres(d0.ny, gtype, alpha, yfile) : ygrid(ny, gtype, alpha, yfile);
   else if (jv.empty()) fail("the y-grid is needed for --y/--yplus: give --grid TYPE ALPHA or --yfile");
 
   // positions -> grid indices (lower half for --yplus; --sym adds the mirror)
